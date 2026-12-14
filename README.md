@@ -1,128 +1,54 @@
-# mlflow-tutorial
+# MLflow + Docker: del dato al modelo desplegado
 
-![img](assets/cartoon-serve-api.png)
+## Propósito del proyecto
 
-I walk through this tutorial and others here on GitHub and on my [Medium blog](https://maria-patterson.medium.com/).  Here is a friend link for open access to the article on Towards Data Science: [*Machine learning model serving for newbies with MLflow*](https://towardsdatascience.com/machine-learning-model-serving-for-newbies-with-mlflow-76f9f0ac3cb2?sk=3fabd570be956c5830591f9ac0fa7991).  I'll always add friend links on my GitHub tutorials for free Medium access if you don't have a paid Medium membership [(referral link)](https://maria-patterson.medium.com/membership).  
+Este proyecto muestra el ciclo de vida de un modelo tradicional de Machine Learning, desde los datos hasta la inferencia. Se basa en el tutorial [Machine Learning Model Serving for Newbies with MLflow](https://towardsdatascience.com/machine-learning-model-serving-for-newbies-with-mlflow-76f9f0ac3cb2/?sk=3fabd570be956c5830591f9ac0fa7991).
 
-*[edit 2024 Sep: I've updated this GitHub repo significantly since publishing my Towards Data Science article in order to upgrade to mlflow 2.16.2 The scripts have been updated, but the Jupyter notebook is now removed as legacy.]*
+El clasificador se utiliza como ejemplo pedagógico: el foco está en cómo se prepara la información, se entrena y evalúa un modelo, se registra y versiona, y finalmente se despliega para recibir datos. El entrenamiento, MLflow, el registro y el serving se ejecutan en contenedores Docker. La instalación local de Python es opcional y se limita a la exploración del dataset.
 
-If you find any of this useful, I always appreciate contributions to my Saturday morning [fancy coffee fund](https://github.com/sponsors/mtpatter)!
+## Datos y modelo
 
-This GitHub repo walks through an example of training a classifier model
-with sklearn and serving the model with mlflow.
-The first section saves the mlflow model locally to disk, and the second
-section shows how to use the mlflow registry for model tracking and versioning.
+Los scripts utilizan el conjunto de datos de cáncer de mama incluido en `scikit-learn`; no descargan datos externos. El conjunto contiene 30 características numéricas y una variable objetivo. El código separa las características (`features`) del objetivo (`target`) y divide los datos de forma estratificada en conjuntos de entrenamiento y prueba, con una semilla fija para que la partición sea reproducible.
 
-## TLDR
+Que el dataset venga integrado en una librería no implica que se haya validado su calidad para un uso productivo. Este ejercicio no realiza una auditoría de datos ni una selección manual de características. Aplica `StandardScaler` como transformación dentro de una tubería (`Pipeline`) de `scikit-learn`, junto con un `RandomForestClassifier` de 100 árboles. La tubería se guarda con el estimador para aplicar la misma transformación cuando el modelo recibe datos nuevos.
 
-To skip through and run all components with Docker Compose you can run
-this whole tutorial with the registry:
+En el flujo con Registry se calculan las métricas `accuracy_train` y `accuracy_test`. Estas permiten comparar el desempeño sobre los datos de entrenamiento y prueba, aunque no sustituyen una evaluación completa del modelo. La predicción se adapta para devolver la probabilidad de la clase positiva, redondeada a cuatro decimales, en lugar de la etiqueta de clase.
 
-```
-docker compose -f docker-compose.yml up --build
-```
+## Componentes y flujo con MLflow
 
-You can access the mlflow registry UI on your localhost at port 8000.
+El flujo principal, definido en `docker-compose.yml`, se compone de tres servicios:
 
-Or to run the tutorial without the registry:
+- **`server`** inicia el servidor de MLflow. Utiliza SQLite (`mlflow.db`) como backend de tracking y guarda los artefactos bajo `mlflow-artifact-root`. La interfaz permite consultar experimentos, ejecuciones, métricas y modelos registrados.
+- **`trainmodel`** ejecuta `clf-train-registry.py` una vez que el servidor está disponible. El script entrena el modelo, registra la ejecución en el experimento `my-experiment`, guarda las métricas y el modelo como artefacto, y crea una versión de `clf-model` en el Model Registry. También incluye un ejemplo de entrada para que MLflow pueda inferir la firma del modelo. Al quedar lista la versión, se le asigna el alias `Staging`.
+- **`servemodel`** espera a que el entrenamiento termine y sirve el modelo identificado por `models:/clf-model@Staging`. El alias permite referirse a la versión designada para esa etapa sin fijar el servicio a un número de versión concreto.
 
-```
-docker compose -f docker-compose-no-registry.yml up --build
-```
+El modelo desplegado recibe datos mediante la API de MLflow y devuelve probabilidades. El conjunto de prueba se puede escribir en `test.csv` para ilustrar el consumo de esa API. Los contenedores montan el directorio del proyecto, por lo que los artefactos y archivos generados quedan disponibles localmente.
 
-with the model served on port 1234.
+## Los dos scripts de entrenamiento
 
-In either case, you can then make predictions as described in the relevant section below.
+- **`clf-train-registry.py`** usa un servidor de tracking, registra métricas y artefactos, crea una versión del modelo en el Registry y le asigna el alias `Staging`. Es el script del flujo integral.
+- **`clf-train.py`** entrena el mismo tipo de modelo y lo guarda localmente en formato MLflow, pero no registra la ejecución, las métricas ni una versión en el Model Registry.
 
-To run only mlflow with Docker (without using my sklearn classifier example), port forwarding to localhost:8000,
-you can use a compose file with the command below:
+Por lo tanto, “sin Registry” no significa “sin MLflow”: el modelo local también se guarda y se sirve usando MLflow. La diferencia es que no existe el ciclo centralizado de tracking y versionado del servidor.
 
-```
-docker compose -f compose-server.yml up --build
-```
+## Los archivos Compose
 
-## Serving models with mlflow (no registry)
+- **`docker-compose.yml`** representa el flujo completo: servidor MLflow, entrenamiento con tracking y Registry, y serving de la versión asociada al alias `Staging`.
+- **`docker-compose-no-registry.yml`** ejecuta el entrenamiento y el serving del modelo local, sin servidor de tracking ni Model Registry.
+- **`compose-server.yml`** inicia únicamente el servidor MLflow; no entrena ni despliega un modelo.
 
-### Train a model
+El flujo completo requiere que los servicios de entrenamiento y serving se coordinen con el servidor MLflow: el entrenamiento espera a que el servidor esté saludable y el serving espera a que el entrenamiento termine correctamente.
 
-The `clf-train.py` script uses the sklearn breast cancer dataset, trains a
-simple random forest classifier, and saves the model to local disk with mlflow.
-Adding the optional flag for writing output test data will split
-the training data first to add an example test data file.
+## Relación con el Data Lifecycle
 
-```
-python clf-train.py clf-model --outputTestData test.csv
-```
+| Data Lifecycle | Ciclo de vida del modelo en este proyecto |
+|---|---|
+| **Ingestión:** obtener los datos de una fuente. | Cargar el dataset incluido en `scikit-learn`. |
+| **Transformación:** preparar datos para su uso. | Separar características y objetivo, dividir los datos y aplicar el escalador. |
+| **Consumo:** utilizar los datos transformados. | Enviar filas a la API y consumir las probabilidades predichas. |
+|  | Entrenar el estimador con los datos de entrenamiento. |
+|  | Validar el modelo con los datos de prueba y registrar métricas. |
+|  | Registrar y versionar el artefacto; identificar una versión con el alias `Staging`. |
+|  | Desplegar el modelo y atender solicitudes de inferencia. |
 
-### Serve model to port 1234
-
-Serve your trained `clf-model` to port 1234.
-
-```
-mlflow models serve -m clf-model -p 1234 -h 0.0.0.0 --env-manager local
-```
-
-## Serving models with mlflow (with registry)
-
-### Start an mlflow server for UI on port 8000
-
-This uses a sqlite database backend and stores model artifacts
-at the local specified location.
-
-```
-mlflow server \
---backend-store-uri sqlite:///mlflow.db \
---default-artifact-root ./mlflow-artifact-root \
---host 0.0.0.0 \
---port 8000
-```
-
-### Train a model
-
-The `clf-train-registry.py` script uses the sklearn breast cancer dataset, trains a
-simple random forest classifier, overwrites the model predict method to return
-probabilities instead of classes, and saves and registers the model with mlflow.
-The newest model is moved to the mlflow `Staging` alias.
-Adding the optional flag for writing output test data will split
-the training data first to add an example test data file.
-
-```
-python clf-train-registry.py clf-model "http://localhost:8000" --outputTestData test.csv
-```
-
-The model is now logged in the mlflow registry and visible in the UI under "my-experiment".
-
-### Serve model to port 1234
-
-Serve your latest `Staging` version of the trained `clf-model` to port 1234.
-
-```
-export MLFLOW_TRACKING_URI=http://localhost:8000
-mlflow models serve -m models:/clf-model@Staging -p 1234 -h 0.0.0.0 --env-manager local
-```
-
-## Make predictions
-
-For inference data in a file called `test.csv`, run the following:
-
-```
-curl http://localhost:1234/invocations  -H 'Content-Type: text/csv' --data-binary @test.csv
-```
-
-or just run the script below:
-
-```
-./predict.sh test.csv
-```
-
-This returns an array of predicted probabilities.
-
-## Cleaning up
-
-If you're using Compose, when finished, shut down all containers with the following command:
-
-```
-docker compose down
-```
-
-Note well that the compose files mount volumes and write to the local directory.
+Ingestión, transformación y consumo siguen siendo conceptos relevantes. El ciclo de vida del modelo los amplía: además de preparar y consumir datos, se deben entrenar y validar modelos, conservar sus artefactos y métricas, administrar versiones y desplegar una versión para realizar inferencias.
